@@ -261,6 +261,13 @@ bot.command('magazadi', async (ctx) => {
             return ctx.reply('❌ Henüz kayıtlı bir mağazanız yok. Önce "İlan Ver" butonunu kullanarak mağazanızı oluşturmalısınız.');
         }
 
+        const adKontrol = await db.query(
+            'SELECT id FROM seller_profiles WHERE LOWER(TRIM(store_name)) = LOWER($1) AND user_id <> $2',
+            [yeniAd, userId]
+        );
+        if (adKontrol.rows.length > 0) {
+            return ctx.reply('❌ Bu mağaza adı zaten başka bir kullanıcı tarafından kullanılıyor. Lütfen farklı bir ad seçin.');
+        }
         await db.query('UPDATE seller_profiles SET store_name = $1 WHERE user_id = $2', [yeniAd, userId]);
         await ctx.reply(`✅ Mağaza adınız başarıyla **${yeniAd}** olarak güncellendi!`, { parse_mode: 'Markdown' });
     } catch (error) {
@@ -1203,12 +1210,27 @@ bot.on('text', async (ctx) => {
     }
 
     if (asama === 'MAGAZA_ISMI_BEKLENIYOR') {
-        if (!geciciVeri[ctx.from.id]) geciciVeri[ctx.from.id] = {};
-        geciciVeri[ctx.from.id].isim = mesaj;
-        sohbetHafizasi[ctx.from.id] = 'MAGAZA_ACIKLAMASI_BEKLENIYOR';
-        return ctx.reply('Açıklama yaz:', anaMenu);
-    } 
-    
+        const temizAd = mesaj.trim();
+        if (!temizAd) {
+            return ctx.reply('❌ Lütfen geçerli bir mağaza adı yazın:', anaMenu);
+        }
+        try {
+            const mevcutMagaza = await db.query(
+                'SELECT id FROM seller_profiles WHERE LOWER(TRIM(store_name)) = LOWER($1)',
+                [temizAd]
+            );
+            if (mevcutMagaza.rows.length > 0) {
+                return ctx.reply('⚠️ Bu mağaza adı zaten başka bir kullanıcı tarafından alınmış! Lütfen farklı bir ad yazın:', anaMenu);
+            }
+            if (!geciciVeri[ctx.from.id]) geciciVeri[ctx.from.id] = {};
+            geciciVeri[ctx.from.id].isim = temizAd;
+            sohbetHafizasi[ctx.from.id] = 'MAGAZA_ACIKLAMASI_BEKLENIYOR';
+            return ctx.reply('Açıklama yaz:', anaMenu);
+        } catch (error) {
+            return ctx.reply('❌ Kontrol sırasında bir hata oluştu, tekrar deneyin:', anaMenu);
+        }
+    }
+
     if (asama === 'MAGAZA_ACIKLAMASI_BEKLENIYOR') {
         try {
             if (!geciciVeri[ctx.from.id]) geciciVeri[ctx.from.id] = { isim: "Mağaza" };
@@ -1260,34 +1282,63 @@ bot.on('photo', async (ctx) => {
         await ctx.reply('⚠️ Önce ilan adımlarını takip edin.', anaMenu);
         return;
     }
-
     try {
         const fileId = ctx.message.photo[ctx.message.photo.length - 1].file_id;
         await db.query('UPDATE product_drafts SET file_id = $2 WHERE telegram_id = $1', [ctx.from.id, fileId]);
-
-        const draftRes = await db.query('SELECT * FROM product_drafts WHERE telegram_id = $1', [ctx.from.id]);
-        const draft = draftRes.rows[0];
-        const fiyat = draft && draft.price ? draft.price : 50;
-
-        const ozelMesajBedeli = Math.ceil(fiyat * 1.5);
-
         await ctx.reply(
-            `🔒 **İlan Mesajlaşma Ayarı**\n\nBu ilan için alıcıların sizinle özel mesajlaşabilmesini istiyor musunuz?`,
+            '📸 **Fotoğraf taslağa eklendi!**\n\nBu görseli silip yeniden gönderebilir veya yayına göndermek için devam edebilirsin:',
             {
                 parse_mode: 'Markdown',
                 ...Markup.inlineKeyboard([
-                    [Markup.button.callback(`💬 Açık (${ozelMesajBedeli} Jeton)`, 'ilan_ayar_acik')],
-                    [Markup.button.callback('🔒 Gizli (Mesajlaşma Kapalı)', 'ilan_ayar_gizli')]
+                    [Markup.button.callback('🚀 Yayına Gönder', 'ilan_foto_yayinla')],
+                    [Markup.button.callback('🗑️ Fotoğrafı Sil', 'ilan_foto_sil')]
                 ])
             }
         );
     } catch (error) {
          delete sohbetHafizasi[ctx.from.id];
          delete geciciVeri[ctx.from.id];
-         ctx.reply(`❌ İşlem yapılamadı. Tekrar deneyin.`, anaMenu);
+         ctx.reply('❌ İşlem yapılamadı. Tekrar deneyin.', anaMenu);
     }
 });
-
+bot.action('ilan_foto_sil', async (ctx) => {
+    try {
+        const telegramId = ctx.from.id;
+        await db.query('UPDATE product_drafts SET file_id = NULL WHERE telegram_id = $1', [telegramId]);
+        sohbetHafizasi[telegramId] = 'URUN_FOTOGRAFI_BEKLENIYOR';
+        await ctx.answerCbQuery('🗑️ Fotoğraf silindi.');
+        await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+        await ctx.reply('🗑️ Fotoğraf silindi. Lütfen yeni fotoğrafı gönderin:', anaMenu);
+    } catch (error) {
+        await ctx.answerCbQuery('❌ Fotoğraf silinemedi.', { show_alert: true });
+    }
+});
+bot.action('ilan_foto_yayinla', async (ctx) => {
+    try {
+        const telegramId = ctx.from.id;
+        const draftRes = await db.query('SELECT * FROM product_drafts WHERE telegram_id = $1', [telegramId]);
+        const draft = draftRes.rows[0];
+        if (!draft || !draft.file_id) {
+            return ctx.answerCbQuery('⚠️ Taslakta fotoğraf bulunamadı, lütfen tekrar fotoğraf gönderin.', { show_alert: true });
+        }
+        const fiyat = draft.price ? draft.price : 50;
+        const ozelMesajBedeli = Math.ceil(fiyat * 1.5);
+        await ctx.answerCbQuery('✅ Yayına hazırlanıyor...');
+        await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+        await ctx.reply(
+            `🔒 **İlan Mesajlaşma Ayarı**\n\nBu ilan için alıcıların sizinle özel mesajlaşabilmesini istiyor musunuz?`,
+            {
+                parse_mode: 'Markdown',
+                ...Markup.inlineKeyboard([
+                    [Markup.button.callback(`💬 Açık (${ozelMesajBedeli} Çip)`, 'ilan_ayar_acik')],
+                    [Markup.button.callback('🔒 Gizli (Mesajlaşma Kapalı)', 'ilan_ayar_gizli')]
+                ])
+            }
+        );
+    } catch (error) {
+        await ctx.answerCbQuery('❌ İşlem başlatılamadı.', { show_alert: true });
+    }
+});
 bot.action(/ilan_ayar_(acik|gizli)/, async (ctx) => {
     try {
         const tercih = ctx.match[1];
